@@ -22,7 +22,12 @@ from .metrics import (
     finite_or_none,
 )
 from .reporting import summarize_records
-from .visualization import save_depth_visualizations, save_point_clouds, save_trajectory_plot
+from .visualization import (
+    save_camera_motion_animation,
+    save_depth_visualizations,
+    save_point_clouds,
+    save_trajectory_plot,
+)
 
 
 def resolve_manifest_path(manifest_root: Path, value: str) -> Path:
@@ -207,6 +212,21 @@ def main() -> None:
                         alignment["depth_scale_aligned_centers"],
                         title=f"{record['clip_id']} / {camera} / {record['task']}",
                     )
+                    if camera == "gripper":
+                        save_camera_motion_animation(
+                            clip_output / "camera_motion.gif",
+                            alignment["ground_truth_c2w"],
+                            alignment["motion_aligned_c2w"],
+                            rgb_frames=rgb_frames,
+                            frame_ids=record["frame_ids"],
+                            title=f"{record['clip_id']} — does the wrist trajectory follow?",
+                            alignment_note=(
+                                f"First pose anchored; depth scale "
+                                f"{depth_scale:.4f}×; no full-trajectory fit"
+                            ),
+                            frame_step=2,
+                            fps=8.0,
+                        )
                     save_point_clouds(
                         clip_output,
                         rgb_frames,
