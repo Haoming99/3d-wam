@@ -164,6 +164,128 @@ def orientation_gauge_alignment(
     return u @ correction @ vt
 
 
+def first_pose_align_camera_trajectory(
+    predicted_c2w: np.ndarray,
+    ground_truth_c2w: np.ndarray,
+    translation_scale: float,
+) -> np.ndarray:
+    """Anchor prediction at the first GT pose without fitting the full path."""
+
+    predicted_c2w = to_homogeneous(predicted_c2w)
+    ground_truth_c2w = to_homogeneous(ground_truth_c2w)
+    if predicted_c2w.shape != ground_truth_c2w.shape:
+        raise ValueError("Predicted and ground-truth trajectories must have matching shapes")
+
+    world_rotation = ground_truth_c2w[0, :3, :3] @ predicted_c2w[0, :3, :3].T
+    predicted_centers = predicted_c2w[:, :3, 3]
+    predicted_start = predicted_centers[0]
+    ground_truth_start = ground_truth_c2w[0, :3, 3]
+
+    aligned = predicted_c2w.copy()
+    aligned[:, :3, :3] = np.einsum("ij,njk->nik", world_rotation, predicted_c2w[:, :3, :3])
+    relative_centers = predicted_centers - predicted_start
+    aligned[:, :3, 3] = (
+        translation_scale * (world_rotation @ relative_centers.T).T + ground_truth_start
+    )
+    return aligned
+
+
+def motion_agreement_metrics(
+    predicted_c2w_aligned: np.ndarray,
+    ground_truth_c2w: np.ndarray,
+    minimum_step_m: float = 1e-5,
+) -> dict[str, float]:
+    """Measure whether two camera trajectories move together, not absolute pose error."""
+
+    predicted_centers = to_homogeneous(predicted_c2w_aligned)[:, :3, 3]
+    ground_truth_centers = to_homogeneous(ground_truth_c2w)[:, :3, 3]
+    predicted_steps = np.diff(predicted_centers, axis=0)
+    ground_truth_steps = np.diff(ground_truth_centers, axis=0)
+    predicted_step_lengths = np.linalg.norm(predicted_steps, axis=1)
+    ground_truth_step_lengths = np.linalg.norm(ground_truth_steps, axis=1)
+    center_errors = np.linalg.norm(predicted_centers - ground_truth_centers, axis=1)
+    result: dict[str, float] = {
+        "start_aligned_center_rmse_m": float(np.sqrt(np.mean(center_errors**2))),
+        "start_aligned_center_mean_m": float(np.mean(center_errors)),
+        "start_aligned_center_median_m": float(np.median(center_errors)),
+        "start_aligned_endpoint_error_m": float(center_errors[-1]),
+    }
+
+    predicted_rotations = to_homogeneous(predicted_c2w_aligned)[:, :3, :3]
+    ground_truth_rotations = to_homogeneous(ground_truth_c2w)[:, :3, :3]
+    orientation_errors = np.asarray(
+        [
+            rotation_angle_deg(gt_rotation.T @ pred_rotation)
+            for gt_rotation, pred_rotation in zip(
+                ground_truth_rotations,
+                predicted_rotations,
+                strict=True,
+            )
+        ]
+    )
+    result.update(
+        {
+            "start_aligned_orientation_mean_deg": float(np.mean(orientation_errors)),
+            "start_aligned_orientation_median_deg": float(np.median(orientation_errors)),
+            "start_aligned_orientation_final_deg": float(orientation_errors[-1]),
+        }
+    )
+
+    moving = (predicted_step_lengths > minimum_step_m) & (ground_truth_step_lengths > minimum_step_m)
+    if np.any(moving):
+        cosines = np.sum(predicted_steps[moving] * ground_truth_steps[moving], axis=1)
+        cosines /= predicted_step_lengths[moving] * ground_truth_step_lengths[moving]
+        cosines = np.clip(cosines, -1.0, 1.0)
+        angles = np.rad2deg(np.arccos(cosines))
+        result.update(
+            {
+                "step_direction_cosine_mean": float(np.mean(cosines)),
+                "step_direction_angle_mean_deg": float(np.mean(angles)),
+                "step_direction_angle_median_deg": float(np.median(angles)),
+                "step_direction_within_30deg_fraction": float(np.mean(angles <= 30.0)),
+                "step_direction_within_60deg_fraction": float(np.mean(angles <= 60.0)),
+            }
+        )
+
+    predicted_path_length = float(np.sum(predicted_step_lengths))
+    ground_truth_path_length = float(np.sum(ground_truth_step_lengths))
+    result["predicted_path_length_m"] = predicted_path_length
+    result["ground_truth_path_length_m"] = ground_truth_path_length
+    if ground_truth_path_length > 1e-12:
+        result["path_length_ratio"] = predicted_path_length / ground_truth_path_length
+
+    if len(predicted_step_lengths) >= 2:
+        predicted_std = float(np.std(predicted_step_lengths))
+        ground_truth_std = float(np.std(ground_truth_step_lengths))
+        if predicted_std > 1e-12 and ground_truth_std > 1e-12:
+            result["step_speed_correlation"] = float(
+                np.corrcoef(predicted_step_lengths, ground_truth_step_lengths)[0, 1]
+            )
+
+    if predicted_path_length > 1e-12 and ground_truth_path_length > 1e-12:
+        predicted_progress = np.concatenate([[0.0], np.cumsum(predicted_step_lengths)]) / predicted_path_length
+        ground_truth_progress = (
+            np.concatenate([[0.0], np.cumsum(ground_truth_step_lengths)]) / ground_truth_path_length
+        )
+        result["normalized_path_progress_rmse"] = float(
+            np.sqrt(np.mean((predicted_progress - ground_truth_progress) ** 2))
+        )
+
+    predicted_displacement = predicted_centers[-1] - predicted_centers[0]
+    ground_truth_displacement = ground_truth_centers[-1] - ground_truth_centers[0]
+    predicted_displacement_norm = np.linalg.norm(predicted_displacement)
+    ground_truth_displacement_norm = np.linalg.norm(ground_truth_displacement)
+    if predicted_displacement_norm > 1e-12 and ground_truth_displacement_norm > 1e-12:
+        cosine = np.clip(
+            np.dot(predicted_displacement, ground_truth_displacement)
+            / (predicted_displacement_norm * ground_truth_displacement_norm),
+            -1.0,
+            1.0,
+        )
+        result["net_displacement_direction_angle_deg"] = float(np.rad2deg(np.arccos(cosine)))
+    return result
+
+
 def relative_pose_errors(
     predicted_c2w: np.ndarray,
     ground_truth_c2w: np.ndarray,
@@ -214,6 +336,12 @@ def evaluate_pose_sequence(
     ground_truth_rotations = ground_truth_c2w[:, :3, :3]
 
     result = relative_pose_errors(predicted_c2w, ground_truth_c2w, depth_scale)
+    motion_aligned_c2w = first_pose_align_camera_trajectory(
+        predicted_c2w,
+        ground_truth_c2w,
+        depth_scale,
+    )
+    result.update(motion_agreement_metrics(motion_aligned_c2w, ground_truth_c2w))
     result["predicted_center_jitter_m_raw"] = float(
         np.sqrt(np.mean(np.sum((predicted_centers - predicted_centers.mean(axis=0)) ** 2, axis=1)))
     )
@@ -281,6 +409,7 @@ def evaluate_pose_sequence(
         }
     alignment["predicted_c2w"] = predicted_c2w
     alignment["ground_truth_c2w"] = ground_truth_c2w
+    alignment["motion_aligned_c2w"] = motion_aligned_c2w
     return result, alignment
 
 

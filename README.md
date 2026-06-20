@@ -126,6 +126,7 @@ summary.json                  aggregate quantitative results
 clips/<clip>/<camera>/
   metrics.json
   comparison.mp4
+  camera_motion.gif
   depth_montage.png
   trajectory.png
   pointcloud_gt.ply
@@ -146,3 +147,21 @@ sbatch scripts/full_validation.slurm
 The published VGGT-Omega memory table reports about 9.66 GB for 50 frames and
 13.37 GB for 100 frames at comparable input shape. A 24 GB GPU is therefore a
 comfortable target for the default 65-frame clips.
+
+## Regenerate the report animation
+
+After a smoke run with `--save-predictions`, regenerate the dynamic wrist-camera
+visualization with:
+
+```bash
+python tools/render_wrist_camera_animation.py \
+  --manifest prepared/abc_d_validation_smoke/manifest.jsonl \
+  --predictions outputs/abc_d_validation_smoke/clips/validation_ann_000000/gripper/predictions.npz \
+  --metrics outputs/abc_d_validation_smoke/clips/validation_ann_000000/gripper/metrics.json \
+  --output docs/assets/wrist_camera_motion.gif
+```
+
+The GIF anchors the first predicted pose to GT and applies the independently
+estimated depth scale. It does not fit the complete trajectory, so the visual
+comparison reveals whether the predicted wrist motion actually follows the GT
+path.
